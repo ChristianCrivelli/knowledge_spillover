@@ -15,6 +15,8 @@ Usage:
     python run_pipeline.py --seeds 20 --max-citing 100      # larger, slower crawl
     python run_pipeline.py --skip-fetch                      # reuse existing citation_graph.json
     python run_pipeline.py --no-kt                           # skip the KT-highlights panel
+    python run_pipeline.py --no-cache                        # bypass the on-disk response cache
+    python run_pipeline.py --clear-cache                     # wipe cached responses, then run fresh
 
 All intermediate and output files are written to the working directory.
 
@@ -40,6 +42,7 @@ from ingestion import (
     compute_spillover_metrics,
     fetch_cern_kt_highlights,
     require_api_key,
+    clear_cache,
 )
 from visualisation import visualise_graph, load_graph_from_json
 
@@ -61,7 +64,9 @@ GRAPH_HTML         = "citation_graph.html"
 # Pipeline steps
 # ─────────────────────────────────────────────────────────────────
 
-def step_fetch_seeds(ror: str, year_start: int, year_end: int, n_seeds: int) -> list[dict]:
+def step_fetch_seeds(
+    ror: str, year_start: int, year_end: int, n_seeds: int, use_cache: bool = True
+) -> list[dict]:
     """
     Step 1 — Fetch CERN's most-cited works over [year_start, year_end].
 
@@ -71,7 +76,10 @@ def step_fetch_seeds(ror: str, year_start: int, year_end: int, n_seeds: int) -> 
     likely to have a rich set of later citers to explore.
     """
     print(f"\n[1/4] Fetching {year_start}-{year_end} works for ROR {ror} …")
-    works = get_cern_works(ror, year_start=year_start, year_end=year_end, max_results=max(n_seeds * 3, 30))
+    works = get_cern_works(
+        ror, year_start=year_start, year_end=year_end,
+        max_results=max(n_seeds * 3, 30), use_cache=use_cache,
+    )
 
     if not works:
         print("  ⚠  No works returned. Check ROR ID, year range, and API key.")
@@ -87,7 +95,7 @@ def step_fetch_seeds(ror: str, year_start: int, year_end: int, n_seeds: int) -> 
     return seed_works
 
 
-def step_build_graph(seed_works: list[dict], max_citing: int) -> dict:
+def step_build_graph(seed_works: list[dict], max_citing: int, use_cache: bool = True) -> dict:
     """
     Step 2 — Build the forward-citation spillover graph from the seeds.
 
@@ -99,6 +107,7 @@ def step_build_graph(seed_works: list[dict], max_citing: int) -> dict:
     graph = build_spillover_graph(
         seed_works=seed_works,
         max_citing_per_work=max_citing,
+        use_cache=use_cache,
     )
 
     with open(GRAPH_JSON, "w", encoding="utf-8") as f:
@@ -177,11 +186,25 @@ def main():
         "--output", default=GRAPH_HTML,
         help=f"Output HTML path (default: {GRAPH_HTML})",
     )
+    parser.add_argument(
+        "--no-cache", action="store_true",
+        help="Bypass the on-disk OpenAlex response cache and always hit the network.",
+    )
+    parser.add_argument(
+        "--clear-cache", action="store_true",
+        help="Delete all cached OpenAlex responses before running (implies fresh data for this run).",
+    )
     args = parser.parse_args()
 
     print("=" * 60)
     print("  knowledge_spillover pipeline")
     print("=" * 60)
+
+    if args.clear_cache:
+        n = clear_cache()
+        print(f"\n--clear-cache: removed {n} cached response file(s).")
+
+    use_cache = not args.no_cache
 
     if not args.skip_fetch:
         try:
@@ -194,8 +217,8 @@ def main():
         print(f"\n--skip-fetch: loading graph from {GRAPH_JSON} …")
         graph = load_graph_from_json(GRAPH_JSON)
     else:
-        seed_works = step_fetch_seeds(args.ror, args.year_start, args.year_end, args.seeds)
-        graph = step_build_graph(seed_works, args.max_citing)
+        seed_works = step_fetch_seeds(args.ror, args.year_start, args.year_end, args.seeds, use_cache=use_cache)
+        graph = step_build_graph(seed_works, args.max_citing, use_cache=use_cache)
 
     metrics = step_metrics(graph)
     output = step_visualise(graph, metrics, include_kt=not args.no_kt)

@@ -18,10 +18,13 @@ OpenAlex API key (free): https://openalex.org/api-key
     also works and takes priority if both are set.
 """
 
+import hashlib
 import os
+import random
 import requests
 import json
 import time
+from pathlib import Path
 from typing import Optional
 
 try:
@@ -159,6 +162,15 @@ CERN_HOME_DOMAIN = "Physical Sciences"
 # it here (this repo is public).
 OPENALEX_API_KEY: Optional[str] = os.environ.get("OPENALEX_API_KEY")
 
+# On-disk response cache: avoids re-fetching identical /works queries
+# across repeated pipeline runs (e.g. re-rendering the visualisation
+# after tweaking colours shouldn't re-hit the API for the same graph).
+CACHE_DIR = Path(__file__).parent / ".cache" / "openalex"
+
+# Retry/backoff for rate limits (429) and transient server/network errors.
+DEFAULT_MAX_RETRIES = 5
+DEFAULT_BACKOFF_BASE = 1.0   # seconds; doubles each retry, plus jitter
+
 
 def _oa_headers() -> dict:
     h = {"User-Agent": "mailto:your@email.com"}   # polite-pool header
@@ -194,11 +206,129 @@ def _clean_id(work_id: str) -> str:
     return work_id.replace("https://openalex.org/", "")
 
 
-def _paginate_works(url: str, params: dict, max_results: int) -> list[dict]:
+# ── Retry with backoff ──────────────────────────────────────────────
+
+def _request_with_backoff(
+    url: str,
+    params: dict,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    timeout: int = 20,
+) -> requests.Response:
+    """
+    GET `url` with exponential backoff on rate limits (429) and
+    transient server/network errors (5xx, connection/timeout errors).
+
+    Honours the `Retry-After` header when present (OpenAlex sends this
+    on 429s); otherwise backs off as DEFAULT_BACKOFF_BASE * 2**attempt,
+    plus a little random jitter so parallel/repeated runs don't retry
+    in lockstep. Non-retryable errors (4xx other than 429) raise
+    immediately via raise_for_status().
+    """
+    last_exc: Optional[Exception] = None
+
+    for attempt in range(max_retries):
+        try:
+            resp = requests.get(url, params=params, headers=_oa_headers(), timeout=timeout)
+        except (requests.ConnectionError, requests.Timeout) as e:
+            last_exc = e
+            resp = None
+        else:
+            if resp.status_code == 429 or resp.status_code >= 500:
+                last_exc = requests.HTTPError(
+                    f"{resp.status_code} response from {url}", response=resp
+                )
+            else:
+                resp.raise_for_status()   # raises on non-retryable 4xx
+                return resp
+
+        if attempt == max_retries - 1:
+            break   # out of retries — fall through to raise below
+
+        retry_after = None
+        if resp is not None:
+            retry_after = resp.headers.get("Retry-After")
+        if retry_after is not None:
+            try:
+                wait = float(retry_after)
+            except ValueError:
+                wait = DEFAULT_BACKOFF_BASE * (2 ** attempt)
+        else:
+            wait = DEFAULT_BACKOFF_BASE * (2 ** attempt)
+        wait += random.uniform(0, 0.5)   # jitter
+
+        status_note = f"HTTP {resp.status_code}" if resp is not None else type(last_exc).__name__
+        print(f"    ⚠  {status_note}, retrying in {wait:.1f}s (attempt {attempt + 1}/{max_retries}) …")
+        time.sleep(wait)
+
+    # Retries exhausted — surface the last known failure.
+    if resp is not None:
+        resp.raise_for_status()   # will raise (status is 429/5xx)
+    raise last_exc if last_exc is not None else RuntimeError(f"Request to {url} failed with no response")
+
+
+# ── On-disk response cache ──────────────────────────────────────────
+
+def _cache_key(url: str, params: dict, max_results: int) -> str:
+    """
+    Stable hash for a logical query, independent of pagination state
+    (cursor) and volatile/non-semantic params (api_key, per_page).
+    """
+    stable = {k: v for k, v in params.items() if k not in ("api_key", "cursor", "per_page")}
+    stable["max_results"] = max_results
+    payload = json.dumps({"url": url, "params": stable}, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _cache_path(key: str) -> Path:
+    return CACHE_DIR / f"{key}.json"
+
+
+def _cache_load(key: str) -> Optional[list[dict]]:
+    path = _cache_path(key)
+    if not path.exists():
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return None   # corrupt/partial cache file — treat as a miss
+
+
+def _cache_save(key: str, results: list[dict]) -> None:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    path = _cache_path(key)
+    tmp_path = path.with_suffix(".json.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(results, f)
+    tmp_path.replace(path)   # atomic-ish: avoids leaving a half-written cache file
+
+
+def clear_cache() -> int:
+    """Delete all cached OpenAlex responses. Returns the number of files removed."""
+    if not CACHE_DIR.exists():
+        return 0
+    removed = 0
+    for f in CACHE_DIR.glob("*.json"):
+        f.unlink()
+        removed += 1
+    return removed
+
+
+def _paginate_works(url: str, params: dict, max_results: int, use_cache: bool = True) -> list[dict]:
     """
     Cursor-paginate an OpenAlex /works query until max_results are collected
     or results run out. per_page is capped at 200 per OpenAlex's own limit.
+
+    When use_cache is True, the full collected result set is cached on
+    disk keyed by the logical query (url + filter/sort/select + max_results),
+    and reused on subsequent calls without hitting the network at all.
     """
+    cache_key = _cache_key(url, params, max_results) if use_cache else None
+    if cache_key is not None:
+        cached = _cache_load(cache_key)
+        if cached is not None:
+            return cached[:max_results]
+
     collected: list[dict] = []
     params = dict(params)
     params["per_page"] = min(max_results, 200)
@@ -206,8 +336,7 @@ def _paginate_works(url: str, params: dict, max_results: int) -> list[dict]:
 
     while len(collected) < max_results:
         params["cursor"] = cursor
-        resp = requests.get(url, params=params, headers=_oa_headers(), timeout=20)
-        resp.raise_for_status()
+        resp = _request_with_backoff(url, params)
         data = resp.json()
         results = data.get("results", [])
         collected.extend(results)
@@ -217,7 +346,10 @@ def _paginate_works(url: str, params: dict, max_results: int) -> list[dict]:
             break
         time.sleep(0.1)   # be polite
 
-    return collected[:max_results]
+    collected = collected[:max_results]
+    if cache_key is not None:
+        _cache_save(cache_key, collected)
+    return collected
 
 
 # ── 2a. CERN's own publication corpus (the "seed" works) ──────────
@@ -227,6 +359,7 @@ def get_cern_works(
     year_start: int = 2016,
     year_end: int = 2025,
     max_results: int = 200,
+    use_cache: bool = True,
 ) -> list[dict]:
     """
     Fetch CERN-affiliated works published in [year_start, year_end],
@@ -251,12 +384,12 @@ def get_cern_works(
         "sort": "cited_by_count:desc",
         "select": "id,doi,title,publication_year,cited_by_count,primary_topic,referenced_works",
     })
-    return _paginate_works(url, params, max_results)
+    return _paginate_works(url, params, max_results, use_cache=use_cache)
 
 
 # ── 2b. Forward citations — who cites a given CERN work ────────────
 
-def get_citing_works(work_id: str, max_results: int = 50) -> list[dict]:
+def get_citing_works(work_id: str, max_results: int = 50, use_cache: bool = True) -> list[dict]:
     """
     Return works that cite `work_id` (forward citations).
 
@@ -270,7 +403,7 @@ def get_citing_works(work_id: str, max_results: int = 50) -> list[dict]:
         "sort": "cited_by_count:desc",
         "select": "id,title,publication_year,cited_by_count,primary_topic,authorships",
     })
-    return _paginate_works(url, params, max_results)
+    return _paginate_works(url, params, max_results, use_cache=use_cache)
 
 
 def _topic_domain(work: dict) -> Optional[str]:
@@ -312,6 +445,7 @@ def build_spillover_graph(
     max_citing_per_work: int = 50,
     home_domain: str = CERN_HOME_DOMAIN,
     exclude_cern_self_citations: bool = True,
+    use_cache: bool = True,
 ) -> dict:
     """
     Build a directed knowledge-spillover graph:
@@ -356,7 +490,7 @@ def build_spillover_graph(
         }
 
         print(f"  Fetching citing works for: {(seed.get('title') or seed_id)[:60]}")
-        citing = get_citing_works(seed_id, max_results=max_citing_per_work)
+        citing = get_citing_works(seed_id, max_results=max_citing_per_work, use_cache=use_cache)
 
         for work in citing:
             work_id = work["id"]

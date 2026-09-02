@@ -1,19 +1,34 @@
 """
 Access CERN 2025 Knowledge Transfer (KT) Highlights
-and OpenAlex 2026 citation graph data.
+and build a forward-citation "knowledge spillover" graph from OpenAlex.
 
 Requirements:
-    pip install requests pyalex
+    pip install -r requirements.txt
 
 OpenAlex API key (free): https://openalex.org/api-key
-  - Without key: 100 credits/day (testing only)
-  - With free key: higher daily limits
+  - As of Feb 2026, a key is REQUIRED (the old no-key 100 credits/day tier
+    is no longer sufficient for anything beyond a smoke test).
+  - Copy .env.example to .env and fill in your key:
+        cp .env.example .env          # macOS/Linux
+        copy .env.example .env        # Windows
+    then edit .env and set OPENALEX_API_KEY=your_key_here.
+    .env is gitignored — never commit it or hardcode the key below,
+    this repo is public. A plain environment variable (`export
+    OPENALEX_API_KEY=...` / `$env:OPENALEX_API_KEY="..."` on PowerShell)
+    also works and takes priority if both are set.
 """
 
+import os
 import requests
 import json
 import time
 from typing import Optional
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()   # loads .env into the environment, if present; a no-op otherwise
+except ImportError:
+    pass   # python-dotenv not installed — .env just won't be picked up automatically
 
 # ─────────────────────────────────────────────────────────────────
 # SECTION 1 — CERN 2025 KT Highlights
@@ -34,6 +49,11 @@ def fetch_cern_kt_highlights(max_per_page: int = 20) -> dict:
       - 'posts'  : list of highlight articles
       - 'pages'  : list of site pages
       - 'summary': key figures scraped from the landing page
+
+    This is the "disclosed" layer of the spillover story: concrete,
+    CERN-reported technology-transfer activity (contracts, licences,
+    industry partners). It complements — but can't be hard-joined to —
+    the citation-based layer in Section 2 below.
     """
     headers = {"User-Agent": "Mozilla/5.0 (research-bot; contact@example.com)"}
     result = {}
@@ -52,7 +72,10 @@ def fetch_cern_kt_highlights(max_per_page: int = 20) -> dict:
     resp_p.raise_for_status()
     result["pages"] = resp_p.json()
 
-    # 1c. Key 2025 figures (hard-coded from the public report)
+    # 1c. Key 2025 figures (hard-coded from the public report — the report
+    # itself is a static highlights page, not a data API, so these numbers
+    # are transcribed rather than scraped; source URL is included so they
+    # can be checked/updated by hand as new reports come out).
     result["summary"] = {
         "year": 2025,
         "report_url": CERN_KT_BASE,
@@ -105,17 +128,36 @@ def download_cern_socio_economic_pdf(dest_path: str = "CERN-socio-economic-2025.
 
 
 # ─────────────────────────────────────────────────────────────────
-# SECTION 2 — OpenAlex 2026 Citation Graph
+# SECTION 2 — OpenAlex knowledge-spillover graph
 # Docs  : https://docs.openalex.org
-# pyalex: pip install pyalex
+#
+# Methodology note: "spillover" is measured here as FORWARD citation —
+# who cites CERN's published work afterwards, and how far that citation
+# travels from CERN's home field (Physical Sciences) and home institution.
+# This is the standard econ-of-innovation sense of the term (cf. Jaffe,
+# Trajtenberg & Henderson's patent-citation approach), and it is the
+# opposite direction from a work's own reference list.
+#
+# `build_reference_graph` at the bottom of this section is kept for
+# context: it's the *backward* graph (what CERN cites) from the first
+# version of this project. That shows absorption, not diffusion, so it's
+# no longer the default pipeline — but it's cheap to compute alongside
+# the spillover graph and is occasionally useful context.
 # ─────────────────────────────────────────────────────────────────
 
 OPENALEX_BASE = "https://api.openalex.org"
+CERN_ROR = "https://ror.org/01ggx4157"
 
-# NOTE: As of February 13 2026, an API key is required.
-# Register free at https://openalex.org/api-key
-# Then set OPENALEX_API_KEY below (or pass via environment variable).
-OPENALEX_API_KEY: Optional[str] = None   # e.g. "your_key_here"
+# CERN's home domain in OpenAlex's 4-domain topic hierarchy
+# (Physical Sciences / Life Sciences / Health Sciences / Social Sciences).
+# A citing work outside this domain is the clearest sign of cross-field
+# spillover.
+CERN_HOME_DOMAIN = "Physical Sciences"
+
+# As of Feb 2026 OpenAlex requires an API key for any real usage volume.
+# Set OPENALEX_API_KEY as an environment variable rather than hardcoding
+# it here (this repo is public).
+OPENALEX_API_KEY: Optional[str] = os.environ.get("OPENALEX_API_KEY")
 
 
 def _oa_headers() -> dict:
@@ -125,102 +167,298 @@ def _oa_headers() -> dict:
     return h
 
 
-# ── 2a. Search works by institution + year ──────────────────────
-
-def get_works_for_institution(
-    ror_id: str,
-    year: int = 2026,
-    max_results: int = 25,
-) -> list[dict]:
-    """
-    Return works published in `year` by an institution identified by its ROR ID.
-
-    Example ROR IDs:
-      CERN      → https://ror.org/01ggx4157
-      MIT       → https://ror.org/042nb2s44
-
-    Each work dict includes: id, title, doi, publication_year,
-    cited_by_count, referenced_works, related_works.
-    """
-    url = f"{OPENALEX_BASE}/works"
-    params = {
-        "filter": f"institutions.ror:{ror_id},publication_year:{year}",
-        "per_page": min(max_results, 200),
-        "select": "id,doi,title,publication_year,cited_by_count,referenced_works,related_works,authorships",
-    }
+def _oa_params(extra: dict) -> dict:
+    params = dict(extra)
     if OPENALEX_API_KEY:
         params["api_key"] = OPENALEX_API_KEY
-
-    resp = requests.get(url, params=params, headers=_oa_headers(), timeout=20)
-    resp.raise_for_status()
-    return resp.json().get("results", [])
+    return params
 
 
-# ── 2b. Build a local citation graph (ego-network) ─────────────
+def require_api_key() -> None:
+    """Raise a clear error early if no OpenAlex key is configured."""
+    if not OPENALEX_API_KEY:
+        raise RuntimeError(
+            "No OpenAlex API key found. OpenAlex has required a key since "
+            "Feb 2026. Get a free one at https://openalex.org/api-key, then "
+            "either:\n"
+            "  1) copy .env.example to .env and fill in OPENALEX_API_KEY, or\n"
+            "  2) set it as an environment variable for this session, e.g.\n"
+            "     export OPENALEX_API_KEY=\"your_key_here\"      (macOS/Linux)\n"
+            "     $env:OPENALEX_API_KEY=\"your_key_here\"        (PowerShell)\n"
+            "then re-run this script."
+        )
 
-def build_citation_graph(
-    seed_work_ids: list[str],
-    depth: int = 1,
-    max_references_per_work: int = 50,
+
+def _clean_id(work_id: str) -> str:
+    """Strip the https://openalex.org/ prefix, if present."""
+    return work_id.replace("https://openalex.org/", "")
+
+
+def _paginate_works(url: str, params: dict, max_results: int) -> list[dict]:
+    """
+    Cursor-paginate an OpenAlex /works query until max_results are collected
+    or results run out. per_page is capped at 200 per OpenAlex's own limit.
+    """
+    collected: list[dict] = []
+    params = dict(params)
+    params["per_page"] = min(max_results, 200)
+    cursor = "*"
+
+    while len(collected) < max_results:
+        params["cursor"] = cursor
+        resp = requests.get(url, params=params, headers=_oa_headers(), timeout=20)
+        resp.raise_for_status()
+        data = resp.json()
+        results = data.get("results", [])
+        collected.extend(results)
+
+        cursor = data.get("meta", {}).get("next_cursor")
+        if not cursor or not results:
+            break
+        time.sleep(0.1)   # be polite
+
+    return collected[:max_results]
+
+
+# ── 2a. CERN's own publication corpus (the "seed" works) ──────────
+
+def get_cern_works(
+    ror_id: str = CERN_ROR,
+    year_start: int = 2016,
+    year_end: int = 2025,
+    max_results: int = 200,
+) -> list[dict]:
+    """
+    Fetch CERN-affiliated works published in [year_start, year_end],
+    sorted by citation count (descending) so the most-cited — and
+    therefore most likely to have accumulated interesting downstream
+    citations — come first.
+
+    A multi-year window matters here specifically because we're about
+    to look at *forward* citations: a paper published last month hasn't
+    had time to be cited by anyone yet, spillover or otherwise.
+
+    Each work dict includes: id, doi, title, publication_year,
+    cited_by_count, primary_topic (domain/field/subfield/topic).
+    """
+    url = f"{OPENALEX_BASE}/works"
+    params = _oa_params({
+        "filter": (
+            f"institutions.ror:{ror_id},"
+            f"from_publication_date:{year_start}-01-01,"
+            f"to_publication_date:{year_end}-12-31"
+        ),
+        "sort": "cited_by_count:desc",
+        "select": "id,doi,title,publication_year,cited_by_count,primary_topic,referenced_works",
+    })
+    return _paginate_works(url, params, max_results)
+
+
+# ── 2b. Forward citations — who cites a given CERN work ────────────
+
+def get_citing_works(work_id: str, max_results: int = 50) -> list[dict]:
+    """
+    Return works that cite `work_id` (forward citations).
+
+    Uses OpenAlex's `cites` filter, which returns works whose reference
+    list includes the given work — i.e. the direction knowledge flows
+    OUT of CERN, not the direction CERN's own papers cite.
+    """
+    url = f"{OPENALEX_BASE}/works"
+    params = _oa_params({
+        "filter": f"cites:{_clean_id(work_id)}",
+        "sort": "cited_by_count:desc",
+        "select": "id,title,publication_year,cited_by_count,primary_topic,authorships",
+    })
+    return _paginate_works(url, params, max_results)
+
+
+def _topic_domain(work: dict) -> Optional[str]:
+    topic = work.get("primary_topic") or {}
+    domain = topic.get("domain") or {}
+    return domain.get("display_name")
+
+
+def _topic_field(work: dict) -> Optional[str]:
+    topic = work.get("primary_topic") or {}
+    field = topic.get("field") or {}
+    return field.get("display_name")
+
+
+def _institution_attrs(work: dict) -> tuple[set[str], set[str], bool]:
+    """
+    Pull the set of institution types and countries across all authorships
+    of a work, plus whether any affiliated institution is CERN itself
+    (so self-citations from CERN authors can be flagged/excluded).
+    """
+    types: set[str] = set()
+    countries: set[str] = set()
+    is_cern = False
+    for authorship in work.get("authorships", []):
+        for inst in authorship.get("institutions", []):
+            if inst.get("type"):
+                types.add(inst["type"])
+            if inst.get("country_code"):
+                countries.add(inst["country_code"])
+            if inst.get("ror") == CERN_ROR:
+                is_cern = True
+    return types, countries, is_cern
+
+
+# ── 2c. Build the spillover graph ───────────────────────────────────
+
+def build_spillover_graph(
+    seed_works: list[dict],
+    max_citing_per_work: int = 50,
+    home_domain: str = CERN_HOME_DOMAIN,
+    exclude_cern_self_citations: bool = True,
 ) -> dict:
     """
-    Build a citation graph starting from a list of OpenAlex work IDs.
+    Build a directed knowledge-spillover graph:
+
+      seed CERN work  →  work that later cites it
 
     Returns:
       {
-        "nodes": {work_id: {"title": ..., "year": ..., "citations": ...}},
-        "edges": [(citing_id, cited_id), ...]   # directed: A cites B
+        "nodes": {
+          work_id: {
+            "title": str, "year": int, "citations": int,
+            "kind": "cern" | "citing",
+            "domain": str | None,       # OpenAlex top-level domain
+            "field": str | None,        # OpenAlex field (finer-grained)
+            "institution_types": [str], # e.g. ["education", "company"]
+            "countries": [str],         # ISO country codes
+          }
+        },
+        "edges": [(cern_work_id, citing_work_id), ...]
       }
 
-    depth=1 : seed → their references  (1 hop)
-    depth=2 : seed → references → references of references  (2 hops, slow)
+    seed_works should be dicts as returned by get_cern_works (they're
+    used directly as the "cern" nodes, so no extra API calls are spent
+    re-fetching them).
+    """
+    require_api_key()
+
+    nodes: dict[str, dict] = {}
+    edges: list[tuple[str, str]] = []
+
+    for seed in seed_works:
+        seed_id = seed["id"]
+        nodes[seed_id] = {
+            "title": seed.get("title", ""),
+            "year": seed.get("publication_year"),
+            "citations": seed.get("cited_by_count", 0),
+            "kind": "cern",
+            "domain": _topic_domain(seed),
+            "field": _topic_field(seed),
+            "institution_types": ["facility"],
+            "countries": ["CH", "FR"],   # CERN straddles the CH/FR border
+        }
+
+        print(f"  Fetching citing works for: {(seed.get('title') or seed_id)[:60]}")
+        citing = get_citing_works(seed_id, max_results=max_citing_per_work)
+
+        for work in citing:
+            work_id = work["id"]
+            types, countries, is_cern = _institution_attrs(work)
+
+            if exclude_cern_self_citations and is_cern:
+                continue
+
+            # Merge rather than overwrite: the same citing work can appear
+            # under multiple CERN seeds.
+            existing = nodes.get(work_id)
+            if existing is None:
+                nodes[work_id] = {
+                    "title": work.get("title", ""),
+                    "year": work.get("publication_year"),
+                    "citations": work.get("cited_by_count", 0),
+                    "kind": "citing",
+                    "domain": _topic_domain(work),
+                    "field": _topic_field(work),
+                    "institution_types": sorted(types),
+                    "countries": sorted(countries),
+                }
+            edges.append((seed_id, work_id))
+
+        time.sleep(0.1)   # be polite between seeds
+
+    return {"nodes": nodes, "edges": edges, "home_domain": home_domain}
+
+
+def compute_spillover_metrics(graph: dict, home_domain: str = CERN_HOME_DOMAIN) -> dict:
+    """
+    Summarise the spillover graph into a handful of headline numbers:
+    what share of citations cross out of CERN's home domain, which
+    domains/countries/institution types receive them, etc.
+    """
+    citing_nodes = [n for n in graph["nodes"].values() if n["kind"] == "citing"]
+    total = len(citing_nodes)
+
+    domain_counts: dict[str, int] = {}
+    country_counts: dict[str, int] = {}
+    type_counts: dict[str, int] = {}
+    cross_domain = 0
+    company_cited = 0
+
+    for n in citing_nodes:
+        domain = n.get("domain") or "Unknown"
+        domain_counts[domain] = domain_counts.get(domain, 0) + 1
+        if domain != home_domain:
+            cross_domain += 1
+
+        for c in n.get("countries", []):
+            country_counts[c] = country_counts.get(c, 0) + 1
+
+        for t in n.get("institution_types", []):
+            type_counts[t] = type_counts.get(t, 0) + 1
+        if "company" in n.get("institution_types", []):
+            company_cited += 1
+
+    return {
+        "total_citing_works": total,
+        "cross_domain_count": cross_domain,
+        "cross_domain_share": round(cross_domain / total, 3) if total else 0.0,
+        "company_cited_count": company_cited,
+        "company_cited_share": round(company_cited / total, 3) if total else 0.0,
+        "by_domain": dict(sorted(domain_counts.items(), key=lambda kv: -kv[1])),
+        "by_country": dict(sorted(country_counts.items(), key=lambda kv: -kv[1])[:10]),
+        "by_institution_type": dict(sorted(type_counts.items(), key=lambda kv: -kv[1])),
+    }
+
+
+# ── 2d. Legacy: backward reference graph (what CERN cites) ─────────
+# Kept for context/comparison — this is the ORIGINAL approach from the
+# first version of this project. It shows what CERN's research is built
+# on (absorption), which is methodologically the opposite of spillover
+# (diffusion outward). Not used by run_pipeline.py by default.
+
+def build_reference_graph(
+    seed_works: list[dict],
+    max_references_per_work: int = 50,
+) -> dict:
+    """
+    Build a backward citation graph: seed CERN work → works it references.
+    See the module-level note above on why this isn't "spillover".
     """
     nodes: dict[str, dict] = {}
     edges: list[tuple[str, str]] = []
-    queue = list(seed_work_ids)
-    visited: set[str] = set()
 
-    for current_depth in range(depth + 1):
-        next_queue: list[str] = []
-        for work_id in queue:
-            if work_id in visited:
-                continue
-            visited.add(work_id)
-
-            # Fetch work metadata
-            clean_id = work_id.replace("https://openalex.org/", "")
-            url = f"{OPENALEX_BASE}/works/{clean_id}"
-            params: dict = {"select": "id,title,publication_year,cited_by_count,referenced_works"}
-            if OPENALEX_API_KEY:
-                params["api_key"] = OPENALEX_API_KEY
-
-            resp = requests.get(url, params=params, headers=_oa_headers(), timeout=15)
-            if resp.status_code == 404:
-                continue
-            resp.raise_for_status()
-            work = resp.json()
-
-            nodes[work_id] = {
-                "title": work.get("title", ""),
-                "year": work.get("publication_year"),
-                "citations": work.get("cited_by_count", 0),
-            }
-
-            # Add edges: this work → referenced works
-            refs = work.get("referenced_works", [])[:max_references_per_work]
-            for ref_id in refs:
-                edges.append((work_id, ref_id))
-                if current_depth < depth:
-                    next_queue.append(ref_id)
-
-            time.sleep(0.1)   # be polite
-
-        queue = next_queue
+    for seed in seed_works:
+        seed_id = seed["id"]
+        nodes[seed_id] = {
+            "title": seed.get("title", ""),
+            "year": seed.get("publication_year"),
+            "citations": seed.get("cited_by_count", 0),
+        }
+        refs = seed.get("referenced_works", [])[:max_references_per_work]
+        for ref_id in refs:
+            edges.append((seed_id, ref_id))
 
     return {"nodes": nodes, "edges": edges}
 
 
-# ── 2c. Export graph to NetworkX (if installed) ────────────────
+# ── 2e. Export graph to NetworkX (if installed) ────────────────
 
 def to_networkx(graph: dict):
     """Convert the citation graph dict to a NetworkX DiGraph."""
@@ -237,11 +475,11 @@ def to_networkx(graph: dict):
     return G
 
 
-# ── 2d. pyalex convenience wrapper ────────────────────────────
+# ── 2f. pyalex convenience wrapper ────────────────────────────
 
-def pyalex_search_cern_2026(max_results: int = 10) -> list:
+def pyalex_search_cern(year: int = 2025, max_results: int = 10) -> list:
     """
-    Use the pyalex library to search for 2026 CERN publications.
+    Use the pyalex library to search for CERN publications in a given year.
     Requires: pip install pyalex
     """
     try:
@@ -256,8 +494,8 @@ def pyalex_search_cern_2026(max_results: int = 10) -> list:
     works = (
         pyalex.Works()
         .filter(
-            institutions={"ror": "https://ror.org/01ggx4157"},  # CERN
-            publication_year=2026,
+            institutions={"ror": CERN_ROR},
+            publication_year=year,
         )
         .sort("cited_by_count", descending=True)
         .get(per_page=max_results)
@@ -266,7 +504,7 @@ def pyalex_search_cern_2026(max_results: int = 10) -> list:
 
 
 # ─────────────────────────────────────────────────────────────────
-# DEMO — run all sections
+# DEMO — run a small end-to-end smoke test
 # ─────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
@@ -297,52 +535,33 @@ if __name__ == "__main__":
         print(f"  [{post['date'][:10]}] {post['title']['rendered']}")
         print(f"    {post['link']}")
 
-    # Uncomment to download the socio-economic PDF:
-    # download_cern_socio_economic_pdf("CERN-socio-economic-2025.pdf")
-
-    # ── OpenAlex citation graph ───────────────────────────────────
+    # ── OpenAlex knowledge-spillover graph ─────────────────────────
     print("\n" + "=" * 60)
-    print("OpenAlex 2026 Citation Graph — CERN publications")
+    print("OpenAlex — CERN Knowledge Spillover (forward citations)")
     print("=" * 60)
-    print("\nNOTE: Set OPENALEX_API_KEY at the top of this file.")
-    print("      Free key: https://openalex.org/api-key\n")
 
-    cern_ror = "https://ror.org/01ggx4157"
-    print(f"Fetching 2026 works for CERN (ROR: {cern_ror}) …")
-    works = get_works_for_institution(cern_ror, year=2026, max_results=10)
-    print(f"Found {len(works)} works (showing up to 10)\n")
+    try:
+        require_api_key()
+    except RuntimeError as e:
+        print(f"\n{e}")
+        raise SystemExit(1)
 
-    seed_ids = []
+    print(f"\nFetching 2016-2025 works for CERN …")
+    works = get_cern_works(year_start=2016, year_end=2025, max_results=10)
+    print(f"Found {len(works)} works (showing top 10 by citations)\n")
+
     for w in works:
-        print(f"  {w.get('publication_year')} | cit={w.get('cited_by_count'):>5} | {w.get('title','')[:70]}")
-        print(f"    {w.get('id')}")
-        seed_ids.append(w["id"])
+        print(f"  {w.get('publication_year')} | cit={w.get('cited_by_count'):>5} | {(w.get('title') or '')[:70]}")
 
-    if seed_ids:
-        print(f"\nBuilding 1-hop citation graph from {len(seed_ids)} seed works …")
-        graph = build_citation_graph(seed_ids[:3], depth=1, max_references_per_work=20)
-        print(f"  Nodes (works): {len(graph['nodes'])}")
-        print(f"  Edges (citations): {len(graph['edges'])}")
+    if works:
+        print(f"\nBuilding spillover graph from {min(3, len(works))} seed works …")
+        graph = build_spillover_graph(works[:3], max_citing_per_work=20)
+        print(f"  Nodes: {len(graph['nodes'])}  Edges: {len(graph['edges'])}")
 
-        # Export to JSON
+        metrics = compute_spillover_metrics(graph)
+        print(f"  Cross-domain share: {metrics['cross_domain_share']:.0%}")
+        print(f"  By domain: {metrics['by_domain']}")
+
         with open("citation_graph.json", "w") as f:
             json.dump(graph, f, indent=2)
         print("  Saved → citation_graph.json")
-
-        # Export to NetworkX (optional)
-        try:
-            G = to_networkx(graph)
-            print(f"  NetworkX DiGraph: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
-        except ImportError:
-            print("  (install networkx for graph analysis: pip install networkx)")
-
-    # ── pyalex convenience ──────────────────────────────────────
-    print("\n─── pyalex search (optional) ───")
-    try:
-        pworks = pyalex_search_cern_2026(max_results=5)
-        for pw in pworks:
-            print(f"  {pw['publication_year']} | {pw['title'][:70]}")
-    except ImportError:
-        print("  pyalex not installed: pip install pyalex")
-    except Exception as e:
-        print(f"  pyalex error: {e}")

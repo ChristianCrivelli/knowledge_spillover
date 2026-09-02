@@ -1,0 +1,5 @@
+requests>=2.31
+pyalex>=0.15
+pyvis>=0.3.2
+networkx>=3.0
+python-dotenv>=1.0

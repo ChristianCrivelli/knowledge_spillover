@@ -245,8 +245,16 @@ def visualise_graph(
             )
 
     # ── Save, then inject legend + optional KT/metrics panel ────────
+    # Not using net.save_graph()/write_html() here: pyvis opens the output
+    # file with no explicit encoding, so it falls back to the platform's
+    # default locale encoding — cp1252 on Windows, which can't represent
+    # non-Latin-1 characters that show up in real paper titles (Greek
+    # letters, math symbols, etc.) and raises UnicodeEncodeError. Render
+    # the HTML ourselves and write it out as UTF-8 explicitly instead.
     output_path = str(Path(output_path).resolve())
-    net.save_graph(output_path)
+    html = net.generate_html(notebook=notebook)
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(html)
 
     n_cern = sum(1 for c in classification.values() if c == "cern")
     n_spillover = sum(1 for c in classification.values() if c == "spillover")

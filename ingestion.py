@@ -58,13 +58,17 @@ def fetch_cern_kt_highlights(max_per_page: int = 20) -> dict:
     industry partners). It complements — but can't be hard-joined to —
     the citation-based layer in Section 2 below.
     """
-    # NOTE: as of Sept 2026 this endpoint has started returning 401
-    # Unauthorized (previously public, no auth needed). Using a normal
-    # browser User-Agent instead of an obvious bot string in case a WAF
-    # rule is blocking on that — unverified, since this sandbox can't
-    # reach kt-report-2025.web.cern.ch either (org egress policy) to
-    # confirm. If this still 401s, the REST API was likely locked down
-    # server-side and needs a different data source. Tracked as #9.
+    # NOTE: as of Sept 2026 this endpoint returns 401 Unauthorized for
+    # everyone (confirmed: {"code":"rest_cannot_access","message":"DRA:
+    # Only authenticated users can access the REST API.",...} — "DRA" is
+    # almost certainly the "Disable REST API" WordPress plugin, so this
+    # is a deliberate server-side lockdown, not a bot/WAF block, and not
+    # fixable from the client side. Tracked as #9. Posts/pages are
+    # therefore fetched best-effort — each is wrapped so a 401 there
+    # doesn't take down the whole function — while `summary` below is a
+    # hardcoded transcription of the public report and always returns
+    # regardless, so the disclosed-layer stats panel keeps working even
+    # with the REST API fully locked down.
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                        "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
@@ -72,19 +76,27 @@ def fetch_cern_kt_highlights(max_per_page: int = 20) -> dict:
     }
     result = {}
 
-    # 1a. Highlight posts
+    # 1a. Highlight posts (best-effort — see note above)
     posts_url = f"{CERN_KT_WP_API}/posts"
     params = {"per_page": max_per_page, "_fields": "id,date,slug,title,excerpt,link,categories"}
-    resp = requests.get(posts_url, params=params, headers=headers, timeout=15)
-    resp.raise_for_status()
-    result["posts"] = resp.json()
+    try:
+        resp = requests.get(posts_url, params=params, headers=headers, timeout=15)
+        resp.raise_for_status()
+        result["posts"] = resp.json()
+    except requests.RequestException as e:
+        result["posts"] = []
+        result["posts_error"] = str(e)
 
-    # 1b. Pages (Management remarks, Figures, Startups…)
+    # 1b. Pages (Management remarks, Figures, Startups…) (best-effort)
     pages_url = f"{CERN_KT_WP_API}/pages"
     params_p = {"per_page": max_per_page, "_fields": "id,slug,title,link"}
-    resp_p = requests.get(pages_url, params=params_p, headers=headers, timeout=15)
-    resp_p.raise_for_status()
-    result["pages"] = resp_p.json()
+    try:
+        resp_p = requests.get(pages_url, params=params_p, headers=headers, timeout=15)
+        resp_p.raise_for_status()
+        result["pages"] = resp_p.json()
+    except requests.RequestException as e:
+        result["pages"] = []
+        result["pages_error"] = str(e)
 
     # 1c. Key 2025 figures (hard-coded from the public report — the report
     # itself is a static highlights page, not a data API, so these numbers
@@ -686,10 +698,14 @@ if __name__ == "__main__":
         for h in summary["highlight_topics"]:
             print(f"  • {h}")
 
-        print(f"\nWordPress posts found: {len(kt['posts'])}")
-        for post in kt["posts"][:5]:
-            print(f"  [{post['date'][:10]}] {post['title']['rendered']}")
-            print(f"    {post['link']}")
+        if kt.get("posts_error"):
+            print(f"\n⚠  WordPress posts/pages unavailable ({kt['posts_error']}); "
+                  f"figures above are from the transcribed summary only.")
+        else:
+            print(f"\nWordPress posts found: {len(kt['posts'])}")
+            for post in kt["posts"][:5]:
+                print(f"  [{post['date'][:10]}] {post['title']['rendered']}")
+                print(f"    {post['link']}")
 
     # ── OpenAlex knowledge-spillover graph ─────────────────────────
     print("\n" + "=" * 60)

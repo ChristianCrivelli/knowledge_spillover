@@ -139,6 +139,9 @@ def step_visualise(graph: dict, metrics: dict | None, include_kt: bool) -> str:
         try:
             kt = fetch_cern_kt_highlights()
             kt_summary = kt["summary"]
+            if kt.get("posts_error"):
+                print(f"  ⚠  Could not fetch CERN KT posts/pages ({kt['posts_error']}); "
+                      f"showing the disclosed-layer stats panel from transcribed figures only.")
         except Exception as e:
             print(f"  ⚠  Could not fetch CERN KT highlights ({e}); continuing without that panel.")
 

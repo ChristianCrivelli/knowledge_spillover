@@ -12,6 +12,29 @@ handful of headline spillover metrics.
 This is a portfolio piece built to demonstrate genuine engagement with CERN's Knowledge
 Transfer mission, not a comparative or general-purpose bibliometrics tool — see [Scope](#scope).
 
+## Key findings
+
+A run against CERN's 15 most-cited 2016–2025 publications (Planck cosmological results,
+the Particle Data Group's *Review of Particle Physics*, Geant4, PDF4LHC, the
+Electron-Ion Collider white paper, and others) produced a graph of **493 nodes and 574
+forward-citation edges**, covering 478 classified citing works:
+
+- **Cross-domain spillover: 2%** of citing works fall outside Physical Sciences (467
+  stayed in Physical Sciences, 10 landed in Health Sciences, 1 in Social Sciences).
+  Spillover from CERN's most-cited work is real but narrow — plausibly concentrated in
+  things like the MEDICIS radionuclide-medicine line CERN's own KT reporting
+  highlights, rather than diffuse across many fields.
+- **Company-cited share: 9%** of citing works have at least one company affiliation —
+  a concrete industry-diffusion signal distinct from citations that stay inside
+  academia.
+- **Geographic reach:** citing works span dozens of countries, led by the US, Germany,
+  Italy, France, and the UK, with meaningful representation from China, Switzerland,
+  Canada, and Poland.
+
+These figures depend on seed count, year window, and how many citing works are pulled
+per seed (see [Usage](#usage)) — they're a first real snapshot, not a fixed result.
+Re-run the pipeline to reproduce or refresh them.
+
 ## Objective
 
 Most citation-based analyses of a research institution look *backward*: what did this
